@@ -39,7 +39,8 @@ public isolated class VectorStore {
     # + user - The username of the database
     # + password - The password of the database
     # + database - The name of the database
-    # + tableName - The name of the table
+    # + tableName - The name of the table. Names are not case-sensitive,
+    # so `MyTable` and `mytable` refer to the same table
     # + port - The port number of the database
     # + options - Additional set of configurations for the database
     # + connectionPool - Properties to configure connection pool
@@ -55,6 +56,7 @@ public isolated class VectorStore {
             @display {label: "Properties to configure connection pool"} sql:ConnectionPool connectionPool = {}, 
             @display {label: "Configurations for the vector store"} Configuration configs = {}) returns ai:Error? {
         do {
+            check validateTableName(tableName);
             self.dbClient = check new (host, user, password, database, port, options, connectionPool);
             self.vectorDimension = configs.vectorDimension;
             self.embeddingType = configs.embeddingType;
@@ -78,34 +80,35 @@ public isolated class VectorStore {
             if entries.length() == 0 {
                 return;
             }
-            string[] valuesClauses = [];
+            EntryColumns denseEntries = {};
+            EntryColumns sparseEntries = {};
             foreach ai:VectorEntry item in entries.cloneReadOnly() {
                 ai:Embedding embedding = item.embedding;
                 string embeddings = embedding is ai:SparseVector ?
                     serializeSparseEmbedding(embedding, self.vectorDimension) : embedding.toJsonString();
-                string embeddingType = embedding is ai:SparseVector ? "sparsevec" : "vector";
-                string? id = item.id;
+                string id = item.id ?: uuid:createRandomUuid();
                 map<anydata> metadata = item.chunk.metadata !is () ? check item.chunk.metadata.cloneWithType() : {};
                 metadata["type"] = item.chunk.'type;
-
-                string valuesClause = string `(
-                    '${id !is () ? sanitizeValue(id) : uuid:createRandomUuid()}',
-                    '${embeddings.toString()}'::${embeddingType},
-                    '${sanitizeValue(item.chunk.content.toString())}',
-                    '${sanitizeValue(metadata.toJsonString())}'
-                )`;
-                valuesClauses.push(valuesClause);
+                EntryColumns columns = embedding is ai:SparseVector ? sparseEntries : denseEntries;
+                columns.ids.push(id);
+                columns.embeddings.push(embeddings);
+                columns.contents.push(item.chunk.content.toString());
+                columns.metadata.push(metadata.toJsonString());
             }
-            string query = string `
-                INSERT INTO ${sanitizeValue(self.tableName)} (
-                    id,
-                    embedding,
-                    content,
-                    metadata
-                ) VALUES ${string:'join(", ", ...valuesClauses)}`;
-            sql:ParameterizedQuery parameterizedQuery = ``;
-            parameterizedQuery.strings = [query];
-            _ = check self.dbClient->execute(parameterizedQuery);
+            // Each column is sent as a single array parameter, which keeps the insert to one statement
+            // without hitting the bind parameter limit for large batches.
+            string columnType = self.embeddingType == ai:SPARSE ? "sparsevec" : "vector";
+            sql:ParameterizedQuery[] selects = [];
+            if denseEntries.ids.length() > 0 {
+                selects.push(unnestEntries(denseEntries, "vector", columnType));
+            }
+            if sparseEntries.ids.length() > 0 {
+                selects.push(unnestEntries(sparseEntries, "sparsevec", columnType));
+            }
+            sql:ParameterizedQuery query = sql:queryConcat(
+                rawQuery(string `INSERT INTO ${self.tableName} (id, embedding, content, metadata) `),
+                joinQueries(selects, " UNION ALL "));
+            _ = check self.dbClient->execute(query);
             return;
         } on fail error err {
             return error("failed to add entries to the vector store", err);
@@ -119,13 +122,13 @@ public isolated class VectorStore {
     # + return - Returns an `ai:Error` if the operation fails, otherwise returns nil
     public isolated function delete(string|string[] ids) returns ai:Error? {
         lock {
-            string query = ids is string ?
-                string `DELETE FROM ${self.tableName} WHERE id = '${sanitizeValue(ids)}'` :
-                string `DELETE FROM ${self.tableName} WHERE id IN 
-                    ('${sanitizeValue(string:'join("','", ...ids.cloneReadOnly()))}')`;
-            sql:ParameterizedQuery parameterizedQuery = ``;
-            parameterizedQuery.strings = [query];
-            _ = check self.dbClient->execute(parameterizedQuery);
+            string[] idList = ids is string[] ? ids.cloneReadOnly() : [ids];
+            if idList.length() == 0 {
+                return;
+            }
+            sql:ParameterizedQuery query = sql:queryConcat(
+                rawQuery(string `DELETE FROM ${self.tableName} WHERE id = ANY(`), `${idList}::varchar[])`);
+            _ = check self.dbClient->execute(query);
         } on fail error err {
             return error("failed to delete entry from the vector store", err);
         }
@@ -145,72 +148,31 @@ public isolated class VectorStore {
             ai:VectorMatch[] matches = [];
             ai:Embedding? embedding = query.cloneReadOnly().embedding;
             ai:MetadataFilters? filters = query.cloneReadOnly().filters;
-            string queryValue = "";
-            if embedding is () && filters is () {
-                queryValue = string `
-                        SELECT
-                            id::text AS id,
-                            embedding::text AS embedding,
-                            content::text AS content,
-                            metadata::json AS metadata
-                        FROM ${sanitizeValue(self.tableName)}
-                        ${query.topK > -1 ? string `LIMIT ${query.topK}` : ""};
-                    `;
-            } else if embedding is () && filters !is () {
-                string filterQuery = generateFilter(filters);
-                queryValue = string `
-                    SELECT
-                        id::text AS id,
-                        embedding::text AS embedding,
-                        content::text AS content,
-                        metadata::json AS metadata
-                    FROM ${sanitizeValue(self.tableName)}
-                    WHERE ${filterQuery}
-                    ${query.topK > -1 ? string `LIMIT ${query.topK}` : ""};
-                `;
+            sql:ParameterizedQuery whereClause = filters !is () ?
+                sql:queryConcat(` WHERE `, check generateFilter(filters)) : ``;
+            sql:ParameterizedQuery limitClause = query.topK > -1 ? ` LIMIT ${query.topK}` : ``;
+            sql:ParameterizedQuery columns = `
+                id::text AS id,
+                embedding::text AS embedding,
+                content::text AS content,
+                metadata::json AS metadata`;
+            sql:ParameterizedQuery queryValue;
+            if embedding is () {
+                queryValue = sql:queryConcat(
+                    `SELECT `, columns, rawQuery(string ` FROM ${self.tableName}`), whereClause, limitClause);
             } else {
                 string embeddings = embedding is ai:SparseVector ?
                     serializeSparseEmbedding(embedding, self.vectorDimension) : embedding.toJsonString();
-                string embeddingType = embedding is ai:SparseVector ? "sparsevec" : "vector";
-                string filterQuery = filters !is () ? generateFilter(filters) : "";
-                string baseWhereClause = string `similarity IS NOT NULL AND NOT similarity = 'NaN'::float`;
-                string innerFilterClause = filterQuery != "" ? string `AND ${filterQuery}` : "";
-                queryValue = string `
-                    ${embedding is ai:SparseVector ?
-                    string `
-                            SELECT *
-                            FROM (
-                                SELECT
-                                    id::text AS id,
-                                    embedding::text AS embedding,
-                                    content::text AS content,
-                                    metadata::json AS metadata,
-                                    (1 - (embedding ${self.similarityMetric} '${embeddings}'::${embeddingType})) AS similarity
-                                FROM ${sanitizeValue(self.tableName)}
-                                ${innerFilterClause}
-                            ) t
-                            WHERE ${baseWhereClause}
-                            ORDER BY similarity DESC
-                            LIMIT ${query.topK};` :
-                    string `
-                            SELECT
-                                id::text AS id,
-                                embedding::text AS embedding,
-                                content::text AS content,
-                                metadata::json AS metadata,
-                                (1 - (embedding ${self.similarityMetric} '${embeddings}'::${embeddingType})) AS similarity
-                            FROM ${sanitizeValue(self.tableName)}
-                            WHERE
-                                (1 - (embedding ${self.similarityMetric} '${embeddings}'::vector)) IS NOT NULL AND NOT
-                                ((1 - (embedding ${self.similarityMetric} '${embeddings}'::vector)) = 'NaN'::float)
-                                ${innerFilterClause}
-                            ORDER BY similarity DESC
-                            LIMIT ${query.topK};`
-                    }`;
+                sql:ParameterizedQuery queryEmbedding = embedding is ai:SparseVector ?
+                    `${embeddings}::sparsevec` : `${embeddings}::vector`;
+                queryValue = sql:queryConcat(
+                    `SELECT * FROM (SELECT `, columns,
+                    rawQuery(string `, (1 - (embedding ${self.similarityMetric} `), queryEmbedding, `)) AS similarity`,
+                    rawQuery(string ` FROM ${self.tableName}`), whereClause,
+                    `) t WHERE similarity IS NOT NULL AND NOT similarity = 'NaN'::float ORDER BY similarity DESC`,
+                    limitClause);
             }
-            sql:ParameterizedQuery parameterizedQuery = ``;
-            parameterizedQuery.strings = [queryValue];
-            stream<SearchResult, sql:Error?> resultStream = self.dbClient->query(parameterizedQuery);
+            stream<SearchResult, sql:Error?> resultStream = self.dbClient->query(queryValue);
             check from SearchResult item in resultStream
                 do {
                     json? metaJson = item["metadata"];
@@ -242,7 +204,7 @@ public isolated class VectorStore {
 
         sql:ParameterizedQuery parameterizedQuery = ``;
         string query = string `
-            CREATE TABLE IF NOT EXISTS ${sanitizeValue(tableName)} (
+            CREATE TABLE IF NOT EXISTS ${tableName} (
                 id VARCHAR PRIMARY KEY,
                 content TEXT,
                 embedding ${self.embeddingType == ai:SPARSE ? "sparsevec" : "vector"}(${self.vectorDimension}),
@@ -253,8 +215,8 @@ public isolated class VectorStore {
 
         string opClass = self.embeddingType == ai:SPARSE ? "sparsevec_cosine_ops" : "vector_cosine_ops";
         query = string `
-            CREATE INDEX IF NOT EXISTS ${sanitizeValue(tableName)}_embedding_idx
-            ON ${sanitizeValue(tableName)}
+            CREATE INDEX IF NOT EXISTS ${tableName}_embedding_idx
+            ON ${tableName}
             USING hnsw (embedding ${opClass});
         `;
         parameterizedQuery.strings = [query];

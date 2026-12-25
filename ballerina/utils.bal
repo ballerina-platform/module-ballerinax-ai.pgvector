@@ -16,6 +16,7 @@
 
 import ballerina/ai;
 import ballerina/lang.regexp;
+import ballerina/sql;
 
 isolated function deserializeSparseEmbedding(string embedding, int dimension) returns ai:SparseVector|error {
     int? indexOf = embedding.indexOf("}");
@@ -54,69 +55,92 @@ isolated function serializeSparseEmbedding(ai:SparseVector embedding, int dimens
     return vector;
 }
 
-isolated function generateOperator(ai:MetadataFilterOperator operator) returns string {
+isolated function generateOperator(ai:MetadataFilterOperator operator) returns string|ai:Error {
     match operator {
         ai:EQUAL => {
             return "=";
         }
-        _ => {
-            return operator;
+        ai:NOT_EQUAL => {
+            return "!=";
+        }
+        ai:GREATER_THAN => {
+            return ">";
+        }
+        ai:LESS_THAN => {
+            return "<";
+        }
+        ai:GREATER_THAN_OR_EQUAL => {
+            return ">=";
+        }
+        ai:LESS_THAN_OR_EQUAL => {
+            return "<=";
         }
     }
+    return error ai:Error(string `unsupported metadata filter operator '${operator}'`);
 }
 
-isolated function generateValue(anydata value) returns string {
-    if value is string {
-        return string `'${value}'`;
-    }
-    return string `'${value.toString()}'::jsonb`;
-}
-
-isolated function generateFilter(ai:MetadataFilters|ai:MetadataFilter node) returns string {
+isolated function generateFilter(ai:MetadataFilters|ai:MetadataFilter node) returns sql:ParameterizedQuery|ai:Error {
     if node is ai:MetadataFilter {
-        string operator = generateOperator(node.operator);
+        sql:ParameterizedQuery operator = rawQuery(string ` ${check generateOperator(node.operator)} `);
+        string key = node.key;
         json value = node.value;
         if value is string {
-            return string `metadata->>'${node.key}' ${operator} '${value}'`;
-        } else {
-            return string `metadata->'${node.key}' ${operator} '${value.toString()}'::jsonb`;
+            return sql:queryConcat(`metadata->>${key}`, operator, `${value}`);
         }
+        string jsonValue = value.toJsonString();
+        return sql:queryConcat(`metadata->${key}`, operator, `${jsonValue}::jsonb`);
+    }
+    if node.filters.length() == 0 {
+        return error ai:Error("metadata filter group must contain at least one filter");
+    }
+    sql:ParameterizedQuery[] filters = [];
+    foreach ai:MetadataFilters|ai:MetadataFilter child in node.filters {
+        filters.push(check generateFilter(child));
     }
     string condition = string ` ${node.condition.toString().toUpperAscii()} `;
-    string[] filters = [];
-    (ai:MetadataFilters|ai:MetadataFilter)[] children = node.filters;
-    foreach (ai:MetadataFilters|ai:MetadataFilter) child in children {
-        string expression = generateFilter(child);
-        if expression.length() > 0 {
-            filters.push(expression);
-        }
-    }
-    if filters.length() == 0 {
-        return "";
-    }
-    if filters.length() == 1 {
-        return filters[0];
-    }
-    return combineElements(filters, condition);
+    return sql:queryConcat(`(`, joinQueries(filters, condition), `)`);
 }
 
-isolated function combineElements(string[] filters, string condition) returns string {
-    string combined = "";
-    foreach string filter in filters {
-        combined += filter;
-        if filter != filters[filters.length() - 1] {
-            combined += condition;
-        }
-    }
-    return combined;
+isolated function unnestEntries(EntryColumns columns, string embeddingType, string columnType)
+        returns sql:ParameterizedQuery {
+    string[] ids = columns.ids;
+    string[] embeddings = columns.embeddings;
+    string[] contents = columns.contents;
+    string[] metadata = columns.metadata;
+    return sql:queryConcat(
+        rawQuery(string `SELECT id, embedding::${embeddingType}::${columnType}, content, metadata::jsonb `),
+        `FROM unnest(${ids}::varchar[], ${embeddings}::text[], ${contents}::text[], ${metadata}::text[])
+            AS entries(id, embedding, content, metadata)`);
 }
 
-isolated function sanitizeValue(string value) returns string {
-    string sanitizedValue = regexp:replaceAll(re `'`, value, "''");
-    regexp:RegExp[] identifiers = [re `;`, re `--`, re `/\*`, re `\*/`, 
-        re `DROP`, re `DELETE`, re `INSERT`, re `UPDATE`, re `CREATE`, re `ALTER`, re `EXEC`, re `UNION`, re `SELECT`];
-    foreach regexp:RegExp identifier in identifiers {
-        sanitizedValue = regexp:replaceAll(identifier, sanitizedValue, "");
+// Joins the queries in a single pass, since repeated `sql:queryConcat` calls copy the whole query each time.
+isolated function joinQueries(sql:ParameterizedQuery[] queries, string separator) returns sql:ParameterizedQuery {
+    string[] strings = [""];
+    sql:Value[] insertions = [];
+    foreach int i in 0 ..< queries.length() {
+        sql:ParameterizedQuery query = queries[i];
+        int last = strings.length() - 1;
+        strings[last] = strings[last] + (i == 0 ? "" : separator) + query.strings[0];
+        strings.push(...query.strings.slice(1));
+        insertions.push(...query.insertions);
     }
-    return sanitizedValue;
+    sql:ParameterizedQuery result = ``;
+    result.strings = strings.cloneReadOnly();
+    result.insertions = insertions;
+    return result;
+}
+
+// Creates a query from a trusted SQL fragment. Never pass user-controlled values to this function.
+isolated function rawQuery(string query) returns sql:ParameterizedQuery {
+    sql:ParameterizedQuery parameterizedQuery = ``;
+    parameterizedQuery.strings = [query];
+    return parameterizedQuery;
+}
+
+isolated function validateTableName(string tableName) returns error? {
+    // PostgreSQL silently truncates identifiers longer than 63 bytes, which could make two stores share a table.
+    if !re `[A-Za-z_][A-Za-z0-9_]{0,62}`.isFullMatch(tableName) {
+        return error(string `invalid table name '${tableName}': use up to 63 letters, digits and underscores, ` +
+            "not starting with a digit");
+    }
 }

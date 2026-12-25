@@ -31,6 +31,13 @@ type SearchResult record {
     float similarity?;
 };
 
+type EntryColumns record {|
+    string[] ids = [];
+    string[] embeddings = [];
+    string[] contents = [];
+    string[] metadata = [];
+|};
+
 type Metadata record {
     string 'type?;
 };
